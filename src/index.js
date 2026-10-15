@@ -14,6 +14,7 @@ const { convertDocxToPdf } = require('./pdfConverter');
 const { isContractQuestion, answerContractQuestion } = require('./contractQuery');
 const { logContractSent, startStatusSync } = require('./notionLogger');
 const { parseRequest, shouldTidy, buildSummaryCard, transcriptFileName } = require('./transcriptIntake');
+const { contractFileName: buildContractFileName, buildContractName, companyAmbiguity } = require('./contractNaming');
 const axios = require('axios');
 const https = require('https');
 const http = require('http');
@@ -468,7 +469,16 @@ async function generateDocuments(clientData, event, client, say) {
   const contractType = contractResult.contractType || (clientData.isMedical ? 'Medical (with BAA)' : 'Non-Medical');
   const filePrefix = company.id === 'vegasvalley' ? 'VegasValley' : 'MSB';
   const safeClientName = clientData.clientName.replace(/[^a-zA-Z0-9]/g, '_');
-  const contractFileName = `${filePrefix}_Contract_${safeClientName}_${Date.now()}.docx`;
+
+  // Contract naming rule: one exact format, shared by the file and the
+  // SignWell document, because the Slack automation matches on the prefix.
+  //   MSB Client Contract - <Client Legal Name> <MM.DD.YYYY>
+  //   VVCS Client Contract - <Client Legal Name> <MM.DD.YYYY>
+  const contractDocumentName = buildContractName({
+    company,
+    clientName: clientData.clientName
+  });
+  const contractFileName = `${contractDocumentName}.docx`;
 
   // Upload contract
   await client.files.uploadV2({
@@ -523,6 +533,7 @@ async function generateDocuments(clientData, event, client, say) {
     const pending = {
       buffer: contractResult.buffer,
       fileName: contractFileName,
+      documentName: contractDocumentName,
       recipientName: clientData.signerName || clientData.clientName,
       recipientEmail: clientData.email || null,
       hasEmail: !!clientData.email,
@@ -796,6 +807,24 @@ app.event('app_mention', async ({ event, client, say }) => {
         return;
       }
 
+      // Which company? A request naming both ("Company: MSB or Vegas V") or
+      // naming neither used to resolve silently - and the wrong entity means
+      // the wrong NMLS ID and the wrong governing law on a signed contract.
+      // Only checked for genuinely new requests; a thread edit inherits the
+      // company from the context already established.
+      if (!existingContext) {
+        const { ambiguous, reason } = companyAmbiguity(text);
+        if (ambiguous) {
+          await say({
+            thread_ts: threadTs,
+            text: reason === 'both'
+              ? `:grey_question: That request names *both* companies, so I don't want to guess \u2014 they use different NMLS IDs and different governing law.\n\nReply with *MSB* or *Vegas Valley* and I'll generate it.`
+              : `:grey_question: Which company is this for \u2014 *MSB* or *Vegas Valley*?\n\nI'd rather ask than guess: they carry different NMLS IDs and different governing law. Reply with the company and I'll generate it.`
+          });
+          return;
+        }
+      }
+
       // If this was detected as a change request but no context, treat as new
       if (parsedData.isChangeRequest && parsedData.requestedChanges && existingContext) {
         const updatedData = { ...existingContext, ...parsedData };
@@ -882,6 +911,7 @@ app.action('approve_send', async ({ ack, body, client, action }) => {
     const signResult = await sendForSignature({
       contractBuffer: pending.buffer,
       fileName: pending.fileName,
+      documentName: pending.documentName,
       recipientName: pending.recipientName,
       recipientEmail: pending.recipientEmail,
       companyConfig: pending.company

@@ -16,7 +16,11 @@ const SIGNWELL_API_URL = 'https://www.signwell.com/api/v1';
  *
  * @param {Object}  opts
  * @param {Buffer}  opts.contractBuffer  The generated .docx file buffer
- * @param {String}  opts.fileName        e.g. 'MSB_Contract_ClientName.docx'
+ * @param {String}  opts.fileName        file name, e.g. 'MSB Client Contract - Acme LLC 10.15.2026.docx'
+ * @param {String} [opts.documentName]   SignWell document name, same string without
+ *                                       the extension. The Slack automation matches
+ *                                       on the "MSB Client Contract" / "VVCS Client
+ *                                       Contract" prefix, so this must not be altered.
  * @param {String}  opts.recipientName   Contact/signer name
  * @param {String}  opts.recipientEmail  Contact email (signing link goes here)
  * @param {Object}  opts.companyConfig   MSB or VV company config
@@ -27,6 +31,7 @@ const SIGNWELL_API_URL = 'https://www.signwell.com/api/v1';
 async function sendForSignature({
   contractBuffer,
   fileName,
+  documentName,
   recipientName,
   recipientEmail,
   companyConfig,
@@ -46,7 +51,8 @@ async function sendForSignature({
   const response = await axios.post(
     `${SIGNWELL_API_URL}/documents`,
     {
-      name: fileName,
+      // Document name carries the naming rule verbatim, without ".docx".
+      name: documentName || String(fileName || '').replace(/\.docx$/i, ''),
       subject: subject || `Collection Service Agreement - ${companyConfig.shortName}`,
       message: message || 'Please review and sign the attached agreement.',
       draft: false,                // send immediately
