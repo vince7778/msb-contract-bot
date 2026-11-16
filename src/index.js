@@ -567,22 +567,52 @@ async function generateDocuments(clientData, event, client, say) {
     const blocks = buildApprovalBlocks(pendingId, pending);
     const fallback = `Contract ready for approval \u2014 ${clientData.clientName}`;
     const existing = activeCardByClient.get(clientKey);
+    const threadTs = event.thread_ts || event.ts;
 
-    if (existing && existing.ts) {
-      // Re-tagged deal: update the existing card, don't post a duplicate.
+    // Only refresh a card in place when it lives in THIS thread (e.g. an
+    // "@ContractBot change the rate" reply). A brand-new request for the same
+    // client - a fresh top-level post, or a re-post after deleting the old
+    // one - must get its own card here, or the rep never sees the
+    // Approve & Send button (Zach / Goli Enterprises, 2026-11-16: every
+    // re-request silently edited the Nov 4 card in the old thread).
+    const sameThread = existing && existing.ts && existing.threadTs === threadTs;
+
+    if (sameThread) {
+      // Re-tagged deal in the same thread: update the card, don't duplicate.
       pendingContracts.delete(existing.pendingId);
       try {
         await client.chat.update({ channel: event.channel, ts: existing.ts, text: fallback, blocks });
-        activeCardByClient.set(clientKey, { pendingId, ts: existing.ts });
+        activeCardByClient.set(clientKey, { pendingId, ts: existing.ts, threadTs });
         pending.cardTs = existing.ts;
       } catch (e) {
-        const res = await client.chat.postMessage({ channel: event.channel, thread_ts: event.thread_ts || event.ts, text: fallback, blocks });
-        activeCardByClient.set(clientKey, { pendingId, ts: res.ts });
+        const res = await client.chat.postMessage({ channel: event.channel, thread_ts: threadTs, text: fallback, blocks });
+        activeCardByClient.set(clientKey, { pendingId, ts: res.ts, threadTs });
         pending.cardTs = res.ts;
       }
     } else {
-      const res = await client.chat.postMessage({ channel: event.channel, thread_ts: event.thread_ts || event.ts, text: fallback, blocks });
-      activeCardByClient.set(clientKey, { pendingId, ts: res.ts });
+      const res = await client.chat.postMessage({ channel: event.channel, thread_ts: threadTs, text: fallback, blocks });
+
+      // An older, still-pending card for this client in another thread is now
+      // stale: retire it so nobody sends the old draft by mistake.
+      if (existing && existing.ts) {
+        pendingContracts.delete(existing.pendingId);
+        let link = '';
+        try {
+          const p = await client.chat.getPermalink({ channel: event.channel, message_ts: res.ts });
+          if (p && p.permalink) link = ` <${p.permalink}|Use the new card>.`;
+        } catch (e) { /* link is optional */ }
+        try {
+          await client.chat.update({
+            channel: event.channel, ts: existing.ts,
+            text: 'Replaced by a newer draft.',
+            blocks: [{ type: 'section', text: { type: 'mrkdwn', text:
+              `:arrows_counterclockwise: *Replaced* — a newer draft for *${clientData.clientName}* was generated in another thread at ${chicagoTime()}.${link}`
+            } }]
+          });
+        } catch (e) { console.error('[Card] retire old card failed:', e.message); }
+      }
+
+      activeCardByClient.set(clientKey, { pendingId, ts: res.ts, threadTs });
       pending.cardTs = res.ts;
     }
   }
