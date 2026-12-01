@@ -3,9 +3,10 @@
  * Uses Claude to analyze call transcripts and extract key information
  */
 
+const { claudeParams, textOf } = require('./claudeModel');
 async function analyzeTranscript(anthropic, transcript) {
   const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-5-20250929',
+    ...claudeParams(),
     max_tokens: 1500,
     messages: [{
       role: 'user',
@@ -38,7 +39,7 @@ Return JSON only, no other text:`
   });
 
   try {
-    const jsonStr = response.content[0].text.trim();
+    const jsonStr = textOf(response).trim();
     // Extract JSON if wrapped in markdown
     const match = jsonStr.match(/\{[\s\S]*\}/);
     const parsed = JSON.parse(match ? match[0] : jsonStr);

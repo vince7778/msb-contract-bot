@@ -7,6 +7,7 @@
  * Supported formats: .docx, .doc, .pdf
  */
 
+const { claudeParams, textOf } = require('./claudeModel');
 const mammoth = require('mammoth');
 const Anthropic = require('@anthropic-ai/sdk');
 const axios = require('axios');
@@ -164,7 +165,7 @@ class ContractDocParser {
       console.log('[DocParser] Sending contract text to Claude for parsing...');
 
       const response = await this.anthropic.messages.create({
-        model: 'claude-sonnet-4-20250514',
+        ...claudeParams(),
         max_tokens: 1024,
         messages: [{
           role: 'user',
@@ -192,7 +193,7 @@ ${contractText.substring(0, 10000)}`
         }]
       });
 
-      const content = response.content[0].text;
+      const content = textOf(response);
       const jsonMatch = content.match(/\{[\s\S]*\}/);
 
       if (jsonMatch) {

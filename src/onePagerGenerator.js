@@ -9,6 +9,7 @@
  * - Personalized to client's specific situation
  */
 
+const { claudeParams, textOf } = require('./claudeModel');
 const { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell,
   AlignmentType, BorderStyle, WidthType, ShadingType, ImageRun, ExternalHyperlink,
   HeightRule, VerticalAlign, convertInchesToTwip } = require('docx');
@@ -53,7 +54,7 @@ async function generateAIContent(anthropic, clientData, company) {
 
   try {
     const response = await anthropic.messages.create({
-      model: 'claude-sonnet-4-5-20250929',
+      ...claudeParams(),
       max_tokens: 2000,
       messages: [{
         role: 'user',
@@ -125,7 +126,7 @@ Return ONLY valid JSON, no markdown or explanation.`
       }]
     });
 
-    const text = response.content[0].text.trim();
+    const text = textOf(response).trim();
     // Try to parse, cleaning up common issues
     let cleanText = text;
     if (text.startsWith('```')) {

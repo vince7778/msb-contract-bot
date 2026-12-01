@@ -3,6 +3,7 @@
  * Creates personalized follow-up emails based on client data and transcript analysis
  */
 
+const { claudeParams, textOf } = require('./claudeModel');
 const { COMPANIES } = require('./companyConfig');
 
 async function generateEmail(anthropic, clientData) {
@@ -21,7 +22,7 @@ async function generateEmail(anthropic, clientData) {
 - Performance-based (no collection, no fee)`;
 
   const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-5-20250929',
+    ...claudeParams(),
     max_tokens: 1000,
     messages: [{
       role: 'user',
@@ -56,7 +57,7 @@ Email body only:`
     }]
   });
 
-  let emailText = response.content[0].text.trim();
+  let emailText = textOf(response).trim();
 
   // Replace placeholder name if we have the signer name
   if (clientData.signerName) {

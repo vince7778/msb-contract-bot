@@ -4,6 +4,7 @@
  * Understands casual messages - no strict format required!
  */
 
+const { claudeParams, textOf } = require('./claudeModel');
 const { detectCompany, COMPANIES } = require('./companyConfig');
 
 // Medical keywords for auto-detection
@@ -32,7 +33,7 @@ async function parseNaturalLanguage(anthropic, text, previousContext = null) {
     : '';
 
   const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-5-20250929',
+    ...claudeParams(),
     max_tokens: 1500,
     messages: [{
       role: 'user',
@@ -100,7 +101,7 @@ Return ONLY valid JSON:
   });
 
   try {
-    const jsonStr = response.content[0].text.trim();
+    const jsonStr = textOf(response).trim();
     const match = jsonStr.match(/\{[\s\S]*\}/);
     const parsed = JSON.parse(match ? match[0] : jsonStr);
 
@@ -259,7 +260,7 @@ async function parseChangeRequest(anthropic, text, originalContext) {
   };
 
   const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-5-20250929',
+    ...claudeParams(),
     max_tokens: 1000,
     messages: [{
       role: 'user',
@@ -299,7 +300,7 @@ Return ONLY valid JSON:
   });
 
   try {
-    const jsonStr = response.content[0].text.trim();
+    const jsonStr = textOf(response).trim();
     const match = jsonStr.match(/\{[\s\S]*\}/);
     const parsed = JSON.parse(match ? match[0] : jsonStr);
 

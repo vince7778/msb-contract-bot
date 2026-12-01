@@ -9,6 +9,7 @@
  * (A future upgrade can answer from a real database instead; see Option B.)
  */
 
+const { claudeParams, textOf } = require('./claudeModel');
 // Channel IDs (overridable via env)
 const REQUESTS_CHANNEL = process.env.CONTRACTS_MAKER_CHANNEL_ID || 'C0ADK85UCF2'; // #contracts-maker
 const SIGNED_CHANNEL = process.env.CONTRACT_CHANNEL_ID || 'C08HFEPLJ0K';          // #sales-2-contracts
@@ -153,12 +154,12 @@ ${requests}
 ${signed}`;
 
   const resp = await anthropic.messages.create({
-    model: 'claude-sonnet-4-5-20250929',
+    ...claudeParams(),
     max_tokens: 600,
     messages: [{ role: 'user', content: prompt }]
   });
 
-  let raw = (resp.content[0] && resp.content[0].text ? resp.content[0].text : '').trim();
+  let raw = textOf(resp).trim();
   // Strip code fences if the model added them
   if (raw.startsWith('```')) raw = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
 

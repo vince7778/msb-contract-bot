@@ -3,6 +3,7 @@
  * Actually modifies the document content!
  */
 
+const { claudeParams, textOf } = require('./claudeModel');
 const fs = require('fs');
 const path = require('path');
 const AdmZip = require('adm-zip');
@@ -56,7 +57,7 @@ async function editDocument(anthropic, buffer, editRequest, originalFilename) {
   try {
     // Step 1: Ask AI what specific text changes to make
     const response = await anthropic.messages.create({
-      model: 'claude-sonnet-4-5-20250929',
+      ...claudeParams(),
       max_tokens: 4000,
       messages: [{
         role: 'user',
@@ -101,7 +102,7 @@ Return ONLY valid JSON, nothing else.`
       }]
     });
 
-    const jsonStr = response.content[0].text.trim();
+    const jsonStr = textOf(response).trim();
     const match = jsonStr.match(/\{[\s\S]*\}/);
     const edits = JSON.parse(match ? match[0] : jsonStr);
 
