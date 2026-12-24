@@ -1,0 +1,227 @@
+/**
+ * Contract activity: SignWell -> Slack + Google Drive (replaces 3 Zaps)
+ * ---------------------------------------------------------------------------
+ * SignWell calls POST /signwell/webhook on this service.
+ *   document_viewed    -> "Contract Viewed" post in Slack
+ *   document_completed -> "Contract Signed" post + PDF in Slack, PDF to Drive
+ *
+ * CONTRACT_ACTIVITY_MODE
+ *   off  (default) nothing listens
+ *   test posts go to CONTRACT_ACTIVITY_TEST_CHANNEL with no @channel, and
+ *        PDFs go to the Drive test folder. Safe to run beside Zapier.
+ *   live posts go to the real channel and folder
+ *
+ * Other env: DRIVE_UPLOAD_URL, DRIVE_UPLOAD_SECRET (see apps-script/), PORT.
+ */
+
+const http = require('http');
+const crypto = require('crypto');
+const axios = require('axios');
+
+const API = 'https://www.signwell.com/api/v1';
+const MAX_BODY = 5 * 1024 * 1024;
+const VIEW_REPEAT_MS = 60 * 1000; // SignWell often fires two views at once
+const DRIVE_LINK = 'https://drive.google.com/drive/folders/1Ud2jHiYdHPDWnLSwoS88ZaiX_km4lU8V';
+
+const mode = () => (process.env.CONTRACT_ACTIVITY_MODE || 'off').toLowerCase();
+const signwell = () => ({ headers: { 'X-Api-Key': process.env.SIGNWELL_API_KEY }, timeout: 30000 });
+
+// Staff and contractor agreements carry pay details, so only documents that
+// are clearly client or counsel contracts get their PDF posted in Slack.
+// Everything is still saved to Drive.
+function isClientContract(name) {
+  const n = String(name || '').replace(/_/g, ' ');
+  return /\bclient contract\b|\bcollection (service )?agreement\b|\bforwarding counsel\b/i.test(n)
+    || /^(MSB|VVCS|VV) contract /i.test(n);
+}
+
+const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function viewedText(doc, signer) {
+  return `:eyes: *Contract Viewed*\n*Document:* ${esc(doc.name)}\n*Viewed by:* ${esc(signer.email || signer.name || 'unknown')}`;
+}
+
+function signedText(doc, isLive) {
+  const who = (doc.recipients || []).map((r) => r.email).filter(Boolean).join(', ');
+  return `:writing_hand: *Contract Signed*${isLive ? ' | <!channel>' : ''}\n\n` +
+    `:page_facing_up: ${esc(doc.name)}\n:bust_in_silhouette: ${esc(who)}\n\n` +
+    `:white_check_mark: PDF attached\n:file_folder: Drive: ${DRIVE_LINK}\n\n` +
+    '_Move to MSB or Vegas Valley folder during next sort._';
+}
+
+/** SignWell's own download name when it sends one, else "<document>_<signer>.pdf". */
+function pdfName(doc, disposition) {
+  const m = /filename="?([^";]+\.pdf)"?/i.exec(disposition || '');
+  if (m) return m[1].replace(/[\/\\:*?"<>|]/g, '_');
+  const signer = ((doc.recipients || [])[0] || {}).name || '';
+  return `${doc.name}_${signer.toLowerCase()}`.replace(/[\/\\:*?"<>|\s]+/g, '_').replace(/_+$/, '') + '.pdf';
+}
+
+function hashMatches(event, hookIds) {
+  const given = Buffer.from(String(event.hash || ''));
+  return hookIds.some((id) => {
+    const want = Buffer.from(crypto.createHmac('sha256', id).update(`${event.type}@${event.time}`).digest('hex'));
+    return want.length === given.length && crypto.timingSafeEqual(want, given);
+  });
+}
+
+async function withRetry(label, fn, waits = [2000, 10000, 60000]) {
+  for (let i = 0; ; i++) {
+    try { return await fn(); } catch (e) {
+      console.error(`[Activity] ${label} failed (try ${i + 1}): ${e.message}`);
+      if (i >= waits.length) throw e;
+      await new Promise((r) => setTimeout(r, waits[i]));
+    }
+  }
+}
+
+/** Real network calls. Tests pass fakes instead. */
+function realDeps(getClient) {
+  return {
+    listHookIds: async () => {
+      const { data } = await axios.get(`${API}/hooks`, signwell());
+      return (Array.isArray(data) ? data : data.hooks || data.data || []).map((h) => h.id).filter(Boolean);
+    },
+    getDocument: async (id) => (await axios.get(`${API}/documents/${encodeURIComponent(id)}`, signwell())).data,
+    getPdf: async (id) => {
+      const res = await axios.get(`${API}/documents/${encodeURIComponent(id)}/completed_pdf`,
+        { ...signwell(), responseType: 'arraybuffer', timeout: 60000 });
+      const buffer = Buffer.from(res.data);
+      if (buffer.subarray(0, 5).toString() !== '%PDF-') throw new Error('SignWell did not return a PDF');
+      return { buffer, disposition: res.headers['content-disposition'] };
+    },
+    postMessage: (channel, text) => getClient().chat.postMessage({ channel, text, unfurl_links: false }),
+    postFile: async (channel, text, buffer, filename) => {
+      const slack = getClient();
+      const file = { file: buffer, filename, title: filename };
+      // Files can't be sent to a user ID, only to the DM it opens (test mode).
+      if (/^U/.test(channel)) {
+        const dm = await slack.chat.postMessage({ channel, text, unfurl_links: false });
+        return slack.files.uploadV2({ ...file, channel_id: dm.channel, thread_ts: dm.ts });
+      }
+      return slack.files.uploadV2({ ...file, channel_id: channel, initial_comment: text });
+    },
+    saveToDrive: async ({ buffer, filename, documentId, test }) => {
+      if (!process.env.DRIVE_UPLOAD_URL || !process.env.DRIVE_UPLOAD_SECRET) throw new Error('Drive upload is not set up');
+      const { data } = await axios.post(process.env.DRIVE_UPLOAD_URL,
+        { secret: process.env.DRIVE_UPLOAD_SECRET, filename, documentId, test, pdf: buffer.toString('base64') },
+        { timeout: 120000, maxBodyLength: Infinity });
+      if (!data || !data.ok) throw new Error(`Drive said: ${(data && data.error) || 'unexpected reply'}`);
+      return data;
+    }
+  };
+}
+
+function createActivity(deps, { retryWaits } = {}) {
+  let hookIds = [];
+  let hooksAt = 0;
+  const recentViews = new Map();
+  const signedDone = new Set();
+
+  async function verify(event) {
+    if (hookIds.length && hashMatches(event, hookIds)) return true;
+    // Refresh at most every 30s so junk requests can't hammer SignWell.
+    if (Date.now() - hooksAt < 30000) return false;
+    hooksAt = Date.now();
+    hookIds = await deps.listHookIds();
+    return hashMatches(event, hookIds);
+  }
+
+  async function handle(payload) {
+    const { event, data } = payload;
+    const live = mode() === 'live';
+    const channel = live
+      ? (process.env.CONTRACT_CHANNEL_ID || 'C08HFEPLJ0K')
+      : process.env.CONTRACT_ACTIVITY_TEST_CHANNEL;
+    if (!channel) throw new Error('CONTRACT_ACTIVITY_TEST_CHANNEL is not set');
+    const id = data.object.id;
+
+    // The hash covers only type and time, so trust nothing else in the body:
+    // read the document back from SignWell.
+    const doc = await withRetry('Read document', () => deps.getDocument(id), retryWaits);
+
+    if (event.type === 'document_viewed') {
+      const email = String((event.related_signer || {}).email || '').toLowerCase();
+      const signer = (doc.recipients || []).find((r) => String(r.email || '').toLowerCase() === email) || {};
+      const key = `${id}:${email}`;
+      const now = Date.now();
+      if (now - (recentViews.get(key) || 0) < VIEW_REPEAT_MS) return 'repeat view';
+      recentViews.set(key, now);
+      for (const [k, t] of recentViews) if (now - t > VIEW_REPEAT_MS) recentViews.delete(k);
+      await withRetry('Viewed post', () => deps.postMessage(channel, viewedText(doc, signer)), retryWaits);
+      return 'viewed';
+    }
+
+    if (!/complet/i.test(doc.status || '')) return 'not completed';
+    if (signedDone.has(id)) return 'already handled';
+    signedDone.add(id);
+    let pdf;
+    try {
+      pdf = await withRetry('Get PDF', () => deps.getPdf(id), retryWaits);
+    } catch (e) {
+      signedDone.delete(id);
+      await deps.postMessage(channel, `:warning: *Contract signed, but the PDF could not be downloaded:* ${esc(doc.name)}. Get it from SignWell.`);
+      throw e;
+    }
+    const filename = pdfName(doc, pdf.disposition);
+
+    // Slack and Drive are independent: one failing must not stop the other.
+    const [slack, drive] = await Promise.allSettled([
+      isClientContract(doc.name)
+        ? withRetry('Signed post', () => deps.postFile(channel, signedText(doc, live), pdf.buffer, filename), retryWaits)
+        : Promise.resolve('skipped'),
+      withRetry('Drive save', () => deps.saveToDrive({ buffer: pdf.buffer, filename, documentId: id, test: !live }), retryWaits)
+    ]);
+    if (drive.status === 'rejected') {
+      await deps.postMessage(channel, `:warning: *Signed contract was not saved to Drive:* ${esc(doc.name)}. Please add it by hand.`);
+    }
+    console.log(`[Activity] Signed "${doc.name}": slack=${slack.status} drive=${drive.status}`);
+    return { slack: slack.status, drive: drive.status, filename };
+  }
+
+  function listener(req, res) {
+    const reply = (code, text) => { res.writeHead(code, { 'Content-Type': 'text/plain' }); res.end(text); };
+    if (req.method === 'GET' && req.url === '/health') return reply(200, `ok ${mode()}`);
+    if (req.method !== 'POST' || req.url.split('?')[0] !== '/signwell/webhook') return reply(404, 'not found');
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) { reply(413, 'too large'); req.destroy(); } else chunks.push(c);
+    });
+    req.on('end', async () => {
+      if (res.writableEnded) return;
+      let payload;
+      try { payload = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return reply(400, 'bad json'); }
+      const { event, data } = payload || {};
+      if (!event || !event.type) return reply(400, 'bad event');
+      try {
+        if (!(await verify(event))) return reply(401, 'bad hash');
+      } catch (e) {
+        console.error('[Activity] Could not verify alert:', e.message);
+        return reply(503, 'try again');
+      }
+      reply(200, 'ok');
+      if (!['document_viewed', 'document_completed'].includes(event.type) || !data || !data.object || !data.object.id) return;
+      handle(payload).catch((e) => console.error(`[Activity] ${event.type} not handled:`, e.message));
+    });
+  }
+
+  return { handle, listener, verify };
+}
+
+let server = null;
+/** Start once per process. getClient returns the current Slack client, which changes on reconnect. */
+function startContractActivity(getClient) {
+  if (server) return server;
+  if (!['test', 'live'].includes(mode())) {
+    console.log('[Activity] SignWell alerts are off (CONTRACT_ACTIVITY_MODE).');
+    return null;
+  }
+  const port = Number(process.env.PORT || 3000);
+  server = http.createServer(createActivity(realDeps(getClient)).listener);
+  server.listen(port, () => console.log(`[Activity] Listening for SignWell alerts on ${port} (${mode()} mode).`));
+  return server;
+}
+
+module.exports = { startContractActivity, createActivity, isClientContract, pdfName, viewedText, signedText };

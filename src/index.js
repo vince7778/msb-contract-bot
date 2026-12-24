@@ -13,6 +13,7 @@ const { sendForSignature } = require('./signwellIntegration');
 const { convertDocxToPdf } = require('./pdfConverter');
 const { isContractQuestion, answerContractQuestion } = require('./contractQuery');
 const { logContractSent, startStatusSync } = require('./notionLogger');
+const { startContractActivity } = require('./contractActivity');
 const { parseRequest, shouldTidy, buildSummaryCard, transcriptFileName } = require('./transcriptIntake');
 const { contractFileName: buildContractFileName, buildContractName, companyAmbiguity } = require('./contractNaming');
 const axios = require('axios');
@@ -1138,6 +1139,7 @@ async function startBot() {
     console.log('🏢 Companies: Midwest Service Bureau, Vegas Valley Collection Service');
     console.log('📋 Templates: 4 standard contracts (MSB/VV × Medical/NonMedical)');
     startStatusSync();
+    startContractActivity(() => currentApp.client);
     console.log('Listening for mentions in Slack...');
   } catch (err) {
     console.error('[StartBot] Failed to start app:', err.message);
