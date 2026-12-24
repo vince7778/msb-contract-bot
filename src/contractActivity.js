@@ -29,6 +29,11 @@ const signwell = () => ({ headers: { 'X-Api-Key': process.env.SIGNWELL_API_KEY }
 // Staff and contractor agreements carry pay details, so only documents that
 // are clearly client or counsel contracts get their PDF posted in Slack.
 // Everything is still saved to Drive.
+// Staff agreement names can include pay, so Slack never shows them.
+function slackName(name) {
+  return isClientContract(name) ? name : 'Staff or other agreement (name hidden, see SignWell)';
+}
+
 function isClientContract(name) {
   const n = String(name || '').replace(/_/g, ' ');
   return /\bclient contract\b|\bcollection (service )?agreement\b|\bforwarding counsel\b/i.test(n)
@@ -38,13 +43,13 @@ function isClientContract(name) {
 const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 function viewedText(doc, signer) {
-  return `:eyes: *Contract Viewed*\n*Document:* ${esc(doc.name)}\n*Viewed by:* ${esc(signer.email || signer.name || 'unknown')}`;
+  return `:eyes: *Contract Viewed*\n*Document:* ${esc(slackName(doc.name))}\n*Viewed by:* ${esc(signer.email || signer.name || 'unknown')}`;
 }
 
 function signedText(doc, isLive) {
   const who = (doc.recipients || []).map((r) => r.email).filter(Boolean).join(', ');
   return `:writing_hand: *Contract Signed*${isLive ? ' | <!channel>' : ''}\n\n` +
-    `:page_facing_up: ${esc(doc.name)}\n:bust_in_silhouette: ${esc(who)}\n\n` +
+    `:page_facing_up: ${esc(slackName(doc.name))}\n:bust_in_silhouette: ${esc(who)}\n\n` +
     `:white_check_mark: PDF attached\n:file_folder: Drive: ${DRIVE_LINK}\n\n` +
     '_Move to MSB or Vegas Valley folder during next sort._';
 }
@@ -160,7 +165,7 @@ function createActivity(deps, { retryWaits } = {}) {
       pdf = await withRetry('Get PDF', () => deps.getPdf(id), retryWaits);
     } catch (e) {
       signedDone.delete(id);
-      await deps.postMessage(channel, `:warning: *Contract signed, but the PDF could not be downloaded:* ${esc(doc.name)}. Get it from SignWell.`);
+      await deps.postMessage(channel, `:warning: *Contract signed, but the PDF could not be downloaded:* ${esc(slackName(doc.name))}. Get it from SignWell.`);
       throw e;
     }
     const filename = pdfName(doc, pdf.disposition);
@@ -173,7 +178,7 @@ function createActivity(deps, { retryWaits } = {}) {
       withRetry('Drive save', () => deps.saveToDrive({ buffer: pdf.buffer, filename, documentId: id, test: !live }), retryWaits)
     ]);
     if (drive.status === 'rejected') {
-      await deps.postMessage(channel, `:warning: *Signed contract was not saved to Drive:* ${esc(doc.name)}. Please add it by hand.`);
+      await deps.postMessage(channel, `:warning: *Signed contract was not saved to Drive:* ${esc(slackName(doc.name))}. Please add it by hand.`);
     }
     console.log(`[Activity] Signed "${doc.name}": slack=${slack.status} drive=${drive.status}`);
     return { slack: slack.status, drive: drive.status, filename };
