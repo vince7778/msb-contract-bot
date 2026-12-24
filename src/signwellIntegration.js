@@ -24,6 +24,8 @@ const SIGNWELL_API_URL = 'https://www.signwell.com/api/v1';
  * @param {String}  opts.recipientName   Contact/signer name
  * @param {String}  opts.recipientEmail  Contact email (signing link goes here)
  * @param {Object}  opts.companyConfig   MSB or VV company config
+ * @param {String} [opts.clientAddress]  Stored with the document so the "Contract
+ *                                       Viewed" alert can show it
  * @param {String} [opts.subject]        Signing email subject (optional)
  * @param {String} [opts.message]        Signing email body (optional)
  * @returns {Promise<Object>} SignWell response: { id, status, recipients[], ... }
@@ -36,7 +38,8 @@ async function sendForSignature({
   recipientEmail,
   companyConfig,
   subject,
-  message
+  message,
+  clientAddress
 }) {
   const apiKey = process.env.SIGNWELL_API_KEY;
   if (!apiKey) {
@@ -48,9 +51,10 @@ async function sendForSignature({
 
   const fileBase64 = contractBuffer.toString('base64');
 
-  const response = await axios.post(
+  const create = (extra) => axios.post(
     `${SIGNWELL_API_URL}/documents`,
     {
+      ...extra,
       // Document name carries the naming rule verbatim, without ".docx".
       name: documentName || String(fileName || '').replace(/\.docx$/i, ''),
       subject: subject || `Collection Service Agreement - ${companyConfig.shortName}`,
@@ -84,7 +88,17 @@ async function sendForSignature({
     }
   );
 
-  return response.data;
+  const address = String(clientAddress || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (!address) return (await create({})).data;
+  try {
+    return (await create({ metadata: { client_address: address } })).data;
+  } catch (e) {
+    // 400/422 means nothing was created. The address is only for an alert, so
+    // it must never be the reason a contract does not go out.
+    if (!e.response || ![400, 422].includes(e.response.status)) throw e;
+    console.warn('[SignWell] Rejected, trying once more without the address:', e.response.status);
+    return (await create({})).data;
+  }
 }
 
 /**

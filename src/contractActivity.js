@@ -3,7 +3,8 @@
  * ---------------------------------------------------------------------------
  * SignWell calls POST /signwell/webhook on this service.
  *   document_viewed    -> "Contract Viewed" post in Slack
- *   document_completed -> "Contract Signed" post + PDF in Slack, PDF to Drive
+ *   document_completed -> "Contract Signed" post + PDF in Slack, PDF to Drive,
+ *                         client added to the client database sheet
  *
  * CONTRACT_ACTIVITY_MODE
  *   off  (default) nothing listens
@@ -17,9 +18,13 @@
 const http = require('http');
 const crypto = require('crypto');
 const axios = require('axios');
+const { pdfText, parseContract, signedOn, cleanAddress, stateOf } = require('./contractDetails');
 
 const API = 'https://www.signwell.com/api/v1';
 const MAX_BODY = 5 * 1024 * 1024;
+// In test mode Zapier still files the real PDF. Wait for it so the sheet links
+// to that copy and not to the test folder.
+const TEST_SHEET_WAIT_MS = 3 * 60 * 1000;
 const VIEW_REPEAT_MS = 60 * 1000; // SignWell often fires two views at once
 const DRIVE_LINK = 'https://drive.google.com/drive/folders/1Ud2jHiYdHPDWnLSwoS88ZaiX_km4lU8V';
 
@@ -30,8 +35,8 @@ const signwell = () => ({ headers: { 'X-Api-Key': process.env.SIGNWELL_API_KEY }
 // are clearly client or counsel contracts get their PDF posted in Slack.
 // Everything is still saved to Drive.
 // Staff agreement names can include pay, so Slack never shows them.
-function slackName(name) {
-  return isClientContract(name) ? name : 'Staff or other agreement (name hidden, see SignWell)';
+function slackName(name, isClient = isClientContract(name)) {
+  return isClient ? name : 'Staff or other agreement (name hidden, see SignWell)';
 }
 
 function isClientContract(name) {
@@ -42,16 +47,46 @@ function isClientContract(name) {
 
 const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-function viewedText(doc, signer) {
-  return `:eyes: *Contract Viewed*\n*Document:* ${esc(slackName(doc.name))}\n*Viewed by:* ${esc(signer.email || signer.name || 'unknown')}`;
+/** State and address lines. Leaves out whatever the contract does not show. */
+function placeLines(clients) {
+  const c = (clients || []).find((x) => x.address);
+  if (!c) return '';
+  const more = clients.length - 1;
+  return (c.state ? `\n:round_pushpin: *State:* ${esc(c.state)}` : '') +
+    `\n:house: ${esc(c.address)}` + (more ? ` _(and ${more} more location${more > 1 ? 's' : ''})_` : '');
 }
 
-function signedText(doc, isLive) {
+// SignWell's viewed alert has no address, so the bot stores it when it sends
+// the contract. Contracts sent another way have none until they are signed.
+function viewedText(doc, signer) {
+  const address = isClientContract(doc.name) ? cleanAddress((doc.metadata || {}).client_address) : '';
+  return `:eyes: *Contract Viewed*\n*Document:* ${esc(slackName(doc.name))}\n*Viewed by:* ${esc(signer.email || signer.name || 'unknown')}` +
+    placeLines([{ address, state: stateOf(address) }]);
+}
+
+function signedText(doc, isLive, details = null) {
   const who = (doc.recipients || []).map((r) => r.email).filter(Boolean).join(', ');
   return `:writing_hand: *Contract Signed*${isLive ? ' | <!channel>' : ''}\n\n` +
-    `:page_facing_up: ${esc(slackName(doc.name))}\n:bust_in_silhouette: ${esc(who)}\n\n` +
+    `:page_facing_up: ${esc(slackName(doc.name, isClientContract(doc.name) || !!details))}\n:bust_in_silhouette: ${esc(who)}` +
+    `${placeLines(details && details.clients)}\n\n` +
     `:white_check_mark: PDF attached\n:file_folder: Drive: ${DRIVE_LINK}\n\n` +
     '_Move to MSB or Vegas Valley folder during next sort._';
+}
+
+const pct = (list) => list.map((n) => `${n}%`).join(' / ');
+
+/** One sheet row per client in the contract. */
+function sheetRows(details) {
+  return details.clients.map((c) => {
+    const notes = [];
+    if (!c.address) notes.push('Contract has no client address');
+    else if (!c.state) notes.push('Contract does not show a US state');
+    if (!details.rate.length) notes.push('Rate not found, check the contract');
+    if (details.rate.length > 1) notes.push('More than one standard rate, see the contract');
+    if (details.earlyRate.length) notes.push(`Also has a first-party early collection rate of ${pct(details.earlyRate)}`);
+    if (!details.litigationRate.length) notes.push('No litigation rate in contract');
+    return { name: c.name, address: c.address, state: c.state, rate: pct(details.rate), litigationRate: pct(details.litigationRate), notes: notes.join('. ') };
+  });
 }
 
 /** SignWell's own download name when it sends one, else "<document>_<signer>.pdf". */
@@ -80,6 +115,15 @@ async function withRetry(label, fn, waits = [2000, 10000, 60000]) {
   }
 }
 
+/** The Google script that saves PDFs and adds rows to the client sheet. */
+async function callScript(body) {
+  if (!process.env.DRIVE_UPLOAD_URL || !process.env.DRIVE_UPLOAD_SECRET) throw new Error('Drive upload is not set up');
+  const { data } = await axios.post(process.env.DRIVE_UPLOAD_URL,
+    { secret: process.env.DRIVE_UPLOAD_SECRET, ...body }, { timeout: 120000, maxBodyLength: Infinity });
+  if (!data || !data.ok) throw new Error(`Google said: ${(data && data.error) || 'unexpected reply'}`);
+  return data;
+}
+
 /** Real network calls. Tests pass fakes instead. */
 function realDeps(getClient) {
   return {
@@ -106,18 +150,18 @@ function realDeps(getClient) {
       }
       return slack.files.uploadV2({ ...file, channel_id: channel, initial_comment: text });
     },
-    saveToDrive: async ({ buffer, filename, documentId, test }) => {
-      if (!process.env.DRIVE_UPLOAD_URL || !process.env.DRIVE_UPLOAD_SECRET) throw new Error('Drive upload is not set up');
-      const { data } = await axios.post(process.env.DRIVE_UPLOAD_URL,
-        { secret: process.env.DRIVE_UPLOAD_SECRET, filename, documentId, test, pdf: buffer.toString('base64') },
-        { timeout: 120000, maxBodyLength: Infinity });
-      if (!data || !data.ok) throw new Error(`Drive said: ${(data && data.error) || 'unexpected reply'}`);
-      return data;
-    }
+    readContract: async (buffer) => {
+      const text = await pdfText(buffer);
+      const details = parseContract(text);
+      return details && { ...details, signedDate: signedOn(text) };
+    },
+    saveToDrive: ({ buffer, filename, documentId, test }) =>
+      callScript({ filename, documentId, test, pdf: buffer.toString('base64') }),
+    saveToSheet: (o) => callScript({ action: 'addClients', ...o })
   };
 }
 
-function createActivity(deps, { retryWaits } = {}) {
+function createActivity(deps, { retryWaits, testSheetWaitMs = TEST_SHEET_WAIT_MS } = {}) {
   let hookIds = [];
   let hooksAt = 0;
   const recentViews = new Map();
@@ -169,19 +213,41 @@ function createActivity(deps, { retryWaits } = {}) {
       throw e;
     }
     const filename = pdfName(doc, pdf.disposition);
+    // An unreadable PDF must not stop the alert. Staff agreements give null.
+    let details = null;
+    try { details = await deps.readContract(pdf.buffer); } catch (e) { console.error('[Activity] Contract not read:', e.message); }
+    // Some client contracts have unusual names, so the content counts too.
+    const isClient = isClientContract(doc.name) || !!details;
 
     // Slack and Drive are independent: one failing must not stop the other.
     const [slack, drive] = await Promise.allSettled([
-      isClientContract(doc.name)
-        ? withRetry('Signed post', () => deps.postFile(channel, signedText(doc, live), pdf.buffer, filename), retryWaits)
+      isClient
+        ? withRetry('Signed post', () => deps.postFile(channel, signedText(doc, live, details), pdf.buffer, filename), retryWaits)
         : Promise.resolve('skipped'),
       withRetry('Drive save', () => deps.saveToDrive({ buffer: pdf.buffer, filename, documentId: id, test: !live }), retryWaits)
     ]);
     if (drive.status === 'rejected') {
-      await deps.postMessage(channel, `:warning: *Signed contract was not saved to Drive:* ${esc(slackName(doc.name))}. Please add it by hand.`);
+      await deps.postMessage(channel, `:warning: *Signed contract was not saved to Drive:* ${esc(slackName(doc.name, isClient))}. Please add it by hand.`);
     }
-    console.log(`[Activity] Signed "${doc.name}": slack=${slack.status} drive=${drive.status}`);
-    return { slack: slack.status, drive: drive.status, filename };
+
+    // Law firm agreements are not clients, so they stay out of the sheet.
+    let sheet = 'skipped';
+    if (isClient && !/forwarding.counsel/i.test(doc.name) && !(details && details.type === 'counsel')) {
+      try {
+        if (!details) throw new Error('client details could not be read from the PDF');
+        if (!live && testSheetWaitMs) await new Promise((r) => setTimeout(r, testSheetWaitMs));
+        const signedDate = details.signedDate || new Date(Number(event.time) * 1000 || Date.now()).toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });
+        const saved = await withRetry('Client sheet', () => deps.saveToSheet({ documentId: id, filename, test: !live,
+          company: details.company, signedDate, clients: sheetRows(details) }), retryWaits);
+        sheet = (saved && saved.result) || 'saved';
+      } catch (e) {
+        console.error('[Activity] Client sheet:', e.message);
+        sheet = 'failed';
+        await deps.postMessage(channel, `:warning: *Client was not added to the client sheet:* ${esc(slackName(doc.name, isClient))}. Please add it by hand.`);
+      }
+    }
+    console.log(`[Activity] Signed "${doc.name}": slack=${slack.status} drive=${drive.status} sheet=${sheet}`);
+    return { slack: slack.status, drive: drive.status, sheet, filename };
   }
 
   function listener(req, res) {

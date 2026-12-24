@@ -945,7 +945,8 @@ app.action('approve_send', async ({ ack, body, client, action }) => {
       documentName: pending.documentName,
       recipientName: pending.recipientName,
       recipientEmail: pending.recipientEmail,
-      companyConfig: pending.company
+      companyConfig: pending.company,
+      clientAddress: pending.address
     });
 
     const signingUrl = signResult.recipients && signResult.recipients[0] && signResult.recipients[0].signing_url;
