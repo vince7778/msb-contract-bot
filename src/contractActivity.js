@@ -27,6 +27,11 @@ const MAX_BODY = 5 * 1024 * 1024;
 const TEST_SHEET_WAIT_MS = 3 * 60 * 1000;
 const VIEW_REPEAT_MS = 60 * 1000; // SignWell often fires two views at once
 const DRIVE_LINK = 'https://drive.google.com/drive/folders/1Ud2jHiYdHPDWnLSwoS88ZaiX_km4lU8V';
+// The Google script files client contracts here, by company.
+const COMPANY_FOLDERS = {
+  MSB: '<https://drive.google.com/drive/folders/1ejP341GsAyr84VeLP5x3DRsixCAlyoKm|MSB Contracts>',
+  VVCS: '<https://drive.google.com/drive/folders/1XVHKmRGVCRMKKx3qP_n7MSbHZn5U2sa1|Vegas Valley Contracts>'
+};
 
 const mode = () => (process.env.CONTRACT_ACTIVITY_MODE || 'off').toLowerCase();
 const signwell = () => ({ headers: { 'X-Api-Key': process.env.SIGNWELL_API_KEY }, timeout: 30000 });
@@ -64,13 +69,18 @@ function viewedText(doc, signer) {
     placeLines([{ address, state: stateOf(address) }]);
 }
 
+/** 'MSB' or 'VVCS' for a client contract, '' for law firms, staff and anything unread. */
+function clientCompany(details) {
+  return details && details.type === 'client' && COMPANY_FOLDERS[details.company] ? details.company : '';
+}
+
 function signedText(doc, isLive, details = null) {
   const who = (doc.recipients || []).map((r) => r.email).filter(Boolean).join(', ');
   return `:writing_hand: *Contract Signed*${isLive ? ' | <!channel>' : ''}\n\n` +
     `:page_facing_up: ${esc(slackName(doc.name, isClientContract(doc.name) || !!details))}\n:bust_in_silhouette: ${esc(who)}` +
     `${placeLines(details && details.clients)}\n\n` +
-    `:white_check_mark: PDF attached\n:file_folder: Drive: ${DRIVE_LINK}\n\n` +
-    '_Move to MSB or Vegas Valley folder during next sort._';
+    ':white_check_mark: PDF attached\n:file_folder: Drive: ' +
+    (clientCompany(details) ? COMPANY_FOLDERS[details.company] : `${DRIVE_LINK}\n\n_Move to the right folder during next sort._`);
 }
 
 const pct = (list) => list.map((n) => `${n}%`).join(' / ');
@@ -155,8 +165,8 @@ function realDeps(getClient) {
       const details = parseContract(text);
       return details && { ...details, signedDate: signedOn(text) };
     },
-    saveToDrive: ({ buffer, filename, documentId, test }) =>
-      callScript({ filename, documentId, test, pdf: buffer.toString('base64') }),
+    saveToDrive: ({ buffer, filename, documentId, test, company }) =>
+      callScript({ filename, documentId, test, company, pdf: buffer.toString('base64') }),
     saveToSheet: (o) => callScript({ action: 'addClients', ...o })
   };
 }
@@ -224,7 +234,7 @@ function createActivity(deps, { retryWaits, testSheetWaitMs = TEST_SHEET_WAIT_MS
       isClient
         ? withRetry('Signed post', () => deps.postFile(channel, signedText(doc, live, details), pdf.buffer, filename), retryWaits)
         : Promise.resolve('skipped'),
-      withRetry('Drive save', () => deps.saveToDrive({ buffer: pdf.buffer, filename, documentId: id, test: !live }), retryWaits)
+      withRetry('Drive save', () => deps.saveToDrive({ buffer: pdf.buffer, filename, documentId: id, test: !live, company: clientCompany(details) }), retryWaits)
     ]);
     if (drive.status === 'rejected') {
       await deps.postMessage(channel, `:warning: *Signed contract was not saved to Drive:* ${esc(slackName(doc.name, isClient))}. Please add it by hand.`);
@@ -240,6 +250,10 @@ function createActivity(deps, { retryWaits, testSheetWaitMs = TEST_SHEET_WAIT_MS
         const saved = await withRetry('Client sheet', () => deps.saveToSheet({ documentId: id, filename, test: !live,
           company: details.company, signedDate, clients: sheetRows(details) }), retryWaits);
         sheet = (saved && saved.result) || 'saved';
+        if (saved && saved.moveError) {
+          console.error('[Activity] Filing:', saved.moveError);
+          await deps.postMessage(channel, `:warning: *Contract was not moved to its company folder:* ${esc(slackName(doc.name, isClient))}. Please move it by hand.`);
+        }
       } catch (e) {
         console.error('[Activity] Client sheet:', e.message);
         sheet = 'failed';
